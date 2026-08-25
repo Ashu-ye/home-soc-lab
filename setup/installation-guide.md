@@ -127,7 +127,7 @@ On the SIEM dashboard: hamburger menu → **Agents** → confirm the victim show
 
 Kali comes with Nmap, Hydra, and Metasploit pre-installed — no additional setup needed for the basic exercises in this repo.
 
-## 5. Run Your First Exercise
+## 5. Run Your First Exercise: SSH Brute-Force Detection
 
 From Kali:
 ```bash
@@ -139,6 +139,120 @@ Then check the SIEM dashboard → **Threat Hunting** → select the victim agent
 
 See [incidents/001-ssh-bruteforce.md](../incidents/001-ssh-bruteforce.md) for a full walkthrough and expected results.
 
+## 6. Automated Containment (Active Response)
+
+Extend the SSH exercise so Wazuh automatically blocks a brute-forcing IP via `iptables`, rather than just alerting.
+
+### Configure active-response on the SIEM manager
+```bash
+sudo nano /var/ossec/etc/ossec.conf
+```
+Add inside `<ossec_config>`:
+```xml
+<command>
+  <name>firewall-drop</name>
+  <executable>firewall-drop</executable>
+  <timeout_allowed>yes</timeout_allowed>
+</command>
+
+<active-response>
+  <disabled>no</disabled>
+  <command>firewall-drop</command>
+  <location>local</location>
+  <rules_id>5763</rules_id>
+  <timeout>600</timeout>
+</active-response>
+```
+
+**Note:** the commonly documented trigger rule for SSH brute-force is `5720`, but that rule depends on a parent (`5716`) that may not fire on every distro/log-format combination. Verify which rule your failed SSH attempts actually match before wiring up active response:
+```bash
+sudo grep "Rule: [0-9]* (level" /var/ossec/logs/alerts/alerts.log | grep -i "ssh\|password" | sort | uniq -c | sort -rn
+```
+Use whichever brute-force correlation rule shows real hits (rule `5763` — "sshd: brute force trying to get access to the system" — was the correct one in this build). See [incidents/002-active-response.md](../incidents/002-active-response.md) for the full investigation.
+
+### Confirm iptables exists on the victim
+```bash
+sudo apt install iptables -y
+```
+(The Wazuh agent already ships with the `firewall-drop` active-response script by default.)
+
+### Restart and test
+```bash
+sudo systemctl restart wazuh-manager
+```
+Re-run the Hydra attack from Kali (let it run 30-60+ seconds), then watch the victim's firewall in real time:
+```bash
+watch -n 1 sudo iptables -L INPUT
+```
+A `DROP` rule targeting the attacker's IP should appear automatically once the correlation threshold is crossed, and disappear again after the configured `timeout` (600s here).
+
+## 7. Port Scan Detection
+
+Port scans generate no application-level logs — nothing for Wazuh to see out of the box. This requires enabling kernel-level connection logging on the victim, then building a custom correlation rule.
+
+### Enable connection logging on the victim
+```bash
+sudo iptables -I INPUT -p tcp -s <attacker-vm-ip> -j LOG --log-prefix "NMAP-SCAN-DETECT: " --log-level 4
+```
+Scope the rule to the attacker's IP specifically — an unscoped rule will also log unrelated background internet traffic.
+
+### Monitor the kernel log with the Wazuh agent
+```bash
+sudo nano /var/ossec/etc/ossec.conf
+```
+Add:
+```xml
+<localfile>
+  <log_format>syslog</log_format>
+  <location>/var/log/kern.log</location>
+</localfile>
+```
+Restart the agent:
+```bash
+sudo systemctl restart wazuh-agent
+```
+
+### Add a custom correlation rule on the SIEM manager
+```bash
+sudo nano /var/ossec/etc/rules/local_rules.xml
+```
+Add:
+```xml
+<group name="local,">
+  <rule id="100100" level="3">
+    <if_sid>4100</if_sid>
+    <description>Firewall: incoming TCP connection logged (potential scan probe).</description>
+  </rule>
+
+  <rule id="100101" level="10" frequency="15" timeframe="10">
+    <if_matched_sid>100100</if_matched_sid>
+    <same_source_ip />
+    <description>Possible port scan detected: multiple firewall log hits from same source IP.</description>
+    <mitre>
+      <id>T1046</id>
+    </mitre>
+  </rule>
+</group>
+```
+
+**Why the two-stage rule:** Wazuh's default firewall rule (`4100`) is `level="0"` — logged internally but not treated as a real alert, and it does not reliably drive a frequency-correlation rule (`if_matched_sid`) built directly on top of it. Rule `100100` re-fires on the same event at a real (non-zero) severity level, and rule `100101` correlates *that* into a single escalated alert once the threshold is crossed. See [incidents/003-port-scan-detection.md](../incidents/003-port-scan-detection.md) for the full investigation and how this was diagnosed with `wazuh-logtest`.
+
+Restart the manager:
+```bash
+sudo systemctl restart wazuh-manager
+```
+
+### Test
+From Kali:
+```bash
+nmap -sV <victim-vm-ip>
+```
+Check for the escalated alert on the SIEM:
+```bash
+sudo grep "100101" /var/ossec/logs/alerts/alerts.log
+```
+Or in the dashboard, search: `rule.id:100101`
+
 ## Troubleshooting
 
-If anything doesn't work as expected, check [lab-notes.md](lab-notes.md) first — it documents the specific issues hit while building this lab (indexer timeouts, VM crashes, the auth.log detection gap) along with their fixes.
+If anything doesn't work as expected, check [lab-notes.md](lab-notes.md) first — it documents the specific issues hit while building this lab (indexer timeouts, VM crashes, log-source gaps, and rule-correlation quirks) along with their fixes.
