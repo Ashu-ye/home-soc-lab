@@ -20,6 +20,9 @@ Three VirtualBox VMs on an isolated internal network (no external exposure):
 └─────────────────┘        └─────────────────┘        └─────────────────┘
 ```
 
+<img width="2000" height="1240" alt="architecture" src="https://github.com/user-attachments/assets/2f148643-4d49-4773-9b35-f4f054e0e82d" />
+
+
 | Role | OS | Purpose |
 |---|---|---|
 | Attacker | Kali Linux | Runs reconnaissance and attack tools (Nmap, Hydra, Metasploit) |
